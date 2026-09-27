@@ -13,7 +13,9 @@ __pycache__/
 
 # Kaggle 训练产出
 dataset/
+dataset_v2/
 open_world_image_clip_nonpretrained/
+open_world_image_clip_nonpretrained_v2/
 
 # 系统文件
 .DS_Store
