@@ -66,7 +66,7 @@ GEN_SPECS = [
     (0, "ADM",          ("ADM", "Fake"),                 ("ADM", "Real")),
     (1, "GLIDE",        ("GLIDE", "Fake"),               ("GLIDE", "Real")),
     (2, "SAGAN",        ("Hybrid_StyleGAN3", "Fake"),    ("Hybrid_FFHQ", "Real")),
-    (3, "ProGAN",       ("Hybrid_ProGAN", "Fake"),       ("Hybrid_MSCOCO", "Real")),
+    (3, "ProGAN",       ("Hybrid_ProGAN", "Fake"),       ("Hybrid_ProGAN", "Real")),
     (4, "VQDM",         ("VQDM", "Fake"),                ("VQDM", "Real")),
     (5, "BigGAN",       ("BigGAN", "Fake"),              ("BigGAN", "Real")),
     (6, "wukong",       ("Wukong", "Fake"),              ("Wukong", "Real")),
