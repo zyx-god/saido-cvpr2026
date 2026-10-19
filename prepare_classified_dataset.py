@@ -65,13 +65,13 @@ ID_TO_CLASS = {v: k for k, v in CLASS_MAPPING.items()}
 GEN_SPECS = [
     (0, "ADM",          ("ADM", "Fake"),                 ("ADM", "Real")),
     (1, "GLIDE",        ("GLIDE", "Fake"),               ("GLIDE", "Real")),
-    (2, "SAGAN",        ("Hybrid_StyleGAN3", "Fake"),    ("Hybrid_FFHQ", "Real")),
-    (3, "ProGAN",       ("Hybrid_ProGAN", "Fake"),       ("Hybrid_ProGAN", "Real")),
+    (2, "SAGAN",        ("Hybrid_StyleGAN3", "Fake"),    ("Hybrid_StyleGAN3", "Real")),
+    (3, "ProGAN",       ("ProGAN", "Fake"),              ("ProGAN", "Real")),
     (4, "VQDM",         ("VQDM", "Fake"),                ("VQDM", "Real")),
     (5, "BigGAN",       ("BigGAN", "Fake"),              ("BigGAN", "Real")),
     (6, "wukong",       ("Wukong", "Fake"),              ("Wukong", "Real")),
     (7, "diffusion1.5", ("SDv5", "Fake"),                ("SDv5", "Real")),
-    (8, "midjourney",   ("Midjourney_ImageNet", "Fake"), ("Midjourney_ImageNet", "Real")),
+    (8, "midjourney",   ("Midjourney", "Fake"),          ("Midjourney", "Real")),
 ]
 
 # Whole-folder corrections for the folder level classifier. The StyleGAN3 fakes
@@ -134,7 +134,7 @@ def allocate(n, train_ratio, val_ratio):
     return n_train, n_val, n - n_train - n_val
 
 
-def build_plan(cells, n_per_scene, train_ratio, val_ratio, seed):
+def build_plan(cells, n_per_scene, train_ratio, val_ratio, seed, per_gen=None):
     rng = random.Random(seed)
     rows = []
     splits = {"train": [], "val": [], "test": []}
@@ -145,7 +145,8 @@ def build_plan(cells, n_per_scene, train_ratio, val_ratio, seed):
             continue
         for scene_id in scenes:
             cell = cells[(model_id, scene_id)]
-            n = min(n_per_scene, len(cell["real"]), len(cell["fake"]))
+            cap = (per_gen or {}).get(model_id, n_per_scene)
+            n = min(cap, len(cell["real"]), len(cell["fake"]))
             if n <= 0:
                 rows.append((model_id, name, scene_id, 0, 0, 0, 0,
                              len(cell["real"]), len(cell["fake"])))
@@ -207,6 +208,8 @@ def main():
     parser.add_argument("--train-ratio", type=float, default=0.70)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=20260101)
+    parser.add_argument("--n-per-gen", type=str, default="",
+                        help="override --n-per-scene per experience, e.g. 2=200,3=40")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true",
                         help="allow writing into an existing --dst directory")
@@ -221,6 +224,8 @@ def main():
     print("  source : %s" % args.src)
     print("  target : %s%s" % (args.dst, "   [dry run]" if args.dry_run else ""))
     print("  pairs per (generator, scene) cell: %d" % args.n_per_scene)
+    if args.n_per_gen:
+        print("  per-experience overrides: %s" % args.n_per_gen)
     print("=" * 78)
 
     if args.dst.exists() and not args.dry_run and not args.force:
@@ -230,8 +235,14 @@ def main():
     cells, _notes = gather_cells(args.src)
 
     print("\n[2/3] selecting pairs and splitting")
+    per_gen = {}
+    for item in args.n_per_gen.split(","):
+        if "=" in item:
+            key, value = item.split("=", 1)
+            per_gen[int(key.strip())] = int(value.strip())
     rows, splits = build_plan(cells, args.n_per_scene,
-                              args.train_ratio, args.val_ratio, args.seed)
+                              args.train_ratio, args.val_ratio, args.seed,
+                              per_gen=per_gen)
 
     print("\n  gen/scene cells   (avail real/fake -> pairs -> train/val/test)")
     print("  %-13s %-9s %-9s %5s %5s %5s %5s" %
