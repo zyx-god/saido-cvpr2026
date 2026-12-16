@@ -61,11 +61,12 @@ def _is_shared_head_name(n: str):
     # SAIDO_CLIP.py. They are shared across all scenes, so IDOM has to treat them
     # like the other shared head params (importance masks + gradient scaling)
     # instead of letting them train on unscaled gradients.
+    # Keep matching substring-based because DataParallel prefixes keys with `module.`.
     return (
         ("visual_projection.weight" in n)
         or ("fc." in n and ".weight" in n)
-        or n.startswith("refine.")
-        or n.startswith("step_embed.")
+        or ("refine." in n)
+        or ("step_embed." in n)
     )
 
 
