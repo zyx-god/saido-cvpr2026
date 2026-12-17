@@ -210,7 +210,7 @@ print("Cell 2 completed")
 # ========== Cell 3: locate official RITA weights and SAIDO log ==============
 import glob
 
-rita_candidates = sorted(glob.glob("/kaggle/input/**/best.pth", recursive=True))
+rita_candidates = sorted(glob.glob("/kaggle/input/**/*.pth", recursive=True))
 print("RITA best.pth candidates:")
 for path in rita_candidates:
     print(" ", path)
