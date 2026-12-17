@@ -211,6 +211,13 @@ def _is_text_only_key(key: str) -> bool:
     return key.startswith("base_text.") or key.startswith("text_projection.")
 
 
+def _is_unused_scene_adapter_key(key: str) -> bool:
+    # training.py collects scene IDs without skipping the TSV header, so it
+    # creates one unused adapter literally named "scene_id". It is never
+    # selected during forward and can be ignored when loading old checkpoints.
+    return "lora_A.scene_id." in key or "lora_B.scene_id." in key
+
+
 def _required_saido_keys(model_state: dict[str, torch.Tensor], scene_ids: Sequence[int]) -> set[str]:
     required: set[str] = set()
     for key in model_state:
@@ -231,7 +238,13 @@ def _required_saido_keys(model_state: dict[str, torch.Tensor], scene_ids: Sequen
 def load_saido_checkpoint(model: torch.nn.Module, checkpoint_path: Path, scene_ids: Sequence[int]) -> None:
     state_dict = _unwrap_checkpoint(_torch_load_cpu(checkpoint_path))
     model_state = model.state_dict()
-    unexpected = sorted(k for k in state_dict if k not in model_state and not _is_text_only_key(k))
+    unexpected = sorted(
+        k
+        for k in state_dict
+        if k not in model_state
+        and not _is_text_only_key(k)
+        and not _is_unused_scene_adapter_key(k)
+    )
     if unexpected:
         raise ValueError(
             f"Unexpected keys in {checkpoint_path.name}: {unexpected[:8]}"
