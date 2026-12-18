@@ -239,6 +239,14 @@ def select_rita_threshold(p_rita: np.ndarray, labels: np.ndarray) -> tuple[float
     )
 
 
+def select_saido_threshold(p_saido: np.ndarray, labels: np.ndarray) -> tuple[float, float]:
+    scores = np.asarray(p_saido, dtype=np.float64).reshape(-1)
+    y = np.asarray(labels, dtype=np.int64).reshape(-1)
+    if scores.size != y.size or scores.size == 0:
+        raise ValueError("SAIDO scores and labels must be non-empty and aligned")
+    return _best_threshold_for_weight(scores, scores, y, weight=0.0)
+
+
 def matrix_metrics(matrix: np.ndarray) -> dict[str, float]:
     arr = np.asarray(matrix, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:

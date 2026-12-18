@@ -30,6 +30,7 @@ from .fusion import (
     select_fusion_with_cv,
     select_rita_threshold,
 )
+from .significance import build_significance_report
 
 
 AUDIT_FIELDS = [
@@ -43,12 +44,14 @@ AUDIT_FIELDS = [
     "p_rita",
     "p_fused",
     "pred_saido",
+    "pred_saido_calibrated",
     "pred_rita",
     "pred_fused",
     "w",
     "tau",
     "fallback",
     "calibration_scope",
+    "tau_saido",
 ]
 
 
@@ -368,8 +371,8 @@ def _calibration_subset(
     val_labels: np.ndarray,
     val_generators: np.ndarray,
     seed: int,
-    seen_cache: dict[int, tuple[dict[str, object], float, str]],
-) -> tuple[dict[str, object], float, str]:
+    seen_cache: dict[int, tuple[dict[str, object], float, float, str]],
+) -> tuple[dict[str, object], float, float, str]:
     if test_generator <= checkpoint_row:
         mask = val_generators == test_generator
         if not np.any(mask):
@@ -380,9 +383,10 @@ def _calibration_subset(
         folds = make_stratified_folds(y, n_splits=5, seed=seed + checkpoint_row * 17 + test_generator)
         selection = select_fusion_with_cv(p_s, p_r, y, folds)
         rita_tau, _ = select_rita_threshold(p_r, y)
+        saido_tau, _ = select_rita_threshold(p_s, y)
         scope = "seen_generator_stratified_cv"
-        seen_cache[test_generator] = (selection, float(rita_tau), scope)
-        return selection, float(rita_tau), scope
+        seen_cache[test_generator] = (selection, float(rita_tau), float(saido_tau), scope)
+        return selection, float(rita_tau), float(saido_tau), scope
 
     seen_mask = val_generators <= checkpoint_row
     seen_generators = sorted(set(int(v) for v in val_generators[seen_mask].tolist()))
@@ -394,14 +398,20 @@ def _calibration_subset(
         folds = make_leave_one_generator_out_folds(groups)
         selection = select_fusion_with_cv(p_s, p_r, y, folds)
         rita_tau, _ = select_rita_threshold(p_r, y)
-        return selection, float(rita_tau), "unseen_leave_one_generator_out_cv"
+        saido_tau, _ = select_rita_threshold(p_s, y)
+        return (
+            selection,
+            float(rita_tau),
+            float(saido_tau),
+            "unseen_leave_one_generator_out_cv",
+        )
 
     if len(seen_generators) == 1:
         only = seen_generators[0]
         if only not in seen_cache:
             raise RuntimeError(f"Calibration for sole seen generator {only} was not computed")
-        selection, rita_tau, _ = seen_cache[only]
-        return selection, rita_tau, "unseen_single_seen_generator_fallback"
+        selection, rita_tau, saido_tau, _ = seen_cache[only]
+        return selection, rita_tau, saido_tau, "unseen_single_seen_generator_fallback"
 
     raise ValueError(f"No seen validation data for checkpoint row {checkpoint_row}")
 
@@ -437,6 +447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     saido_matrix = np.full((9, 9), np.nan, dtype=np.float64)
     rita_matrix = np.full((9, 9), np.nan, dtype=np.float64)
     fused_matrix = np.full((9, 9), np.nan, dtype=np.float64)
+    saido_cal_matrix = np.full((9, 9), np.nan, dtype=np.float64)
     calibration_records: list[dict[str, object]] = []
     audit_rows: list[dict[str, object]] = []
 
@@ -453,7 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         seen_cache: dict[int, tuple[dict[str, object], float, str]] = {}
         for test_generator in range(9):
-            selection, rita_tau, scope = _calibration_subset(
+            selection, rita_tau, saido_tau, scope = _calibration_subset(
                 row_index,
                 test_generator,
                 val_p_saido,
@@ -473,10 +484,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             y = test_labels[test_mask]
             p_fused = fuse_probabilities(p_s, p_r, weight)
             pred_saido = predictions_at_threshold(p_s, 0.5)
+            pred_saido_calibrated = predictions_at_threshold(p_s, saido_tau)
             pred_rita = predictions_at_threshold(p_r, rita_tau)
             pred_fused = predictions_at_threshold(p_fused, tau)
 
             saido_matrix[row_index, test_generator] = accuracy(y, pred_saido)
+            saido_cal_matrix[row_index, test_generator] = accuracy(y, pred_saido_calibrated)
             rita_matrix[row_index, test_generator] = accuracy(y, pred_rita)
             fused_matrix[row_index, test_generator] = accuracy(y, pred_fused)
 
@@ -490,6 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "tau": tau,
                 "fallback": fallback,
                 "rita_tau": float(rita_tau),
+                "saido_tau": float(saido_tau),
                 **{
                     key: value
                     for key, value in selection.items()
@@ -513,10 +527,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "p_rita": f"{float(p_r[offset]):.8f}",
                         "p_fused": f"{float(p_fused[offset]):.8f}",
                         "pred_saido": int(pred_saido[offset]),
+                        "pred_saido_calibrated": int(pred_saido_calibrated[offset]),
                         "pred_rita": int(pred_rita[offset]),
                         "pred_fused": int(pred_fused[offset]),
                         "w": f"{weight:.4f}",
                         "tau": f"{tau:.4f}",
+                        "tau_saido": f"{saido_tau:.4f}",
                         "fallback": int(fallback),
                         "calibration_scope": scope,
                     }
@@ -551,9 +567,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name, matrix in (
         ("saido", saido_matrix),
         ("rita", rita_matrix),
+        ("saido_calibrated", saido_cal_matrix),
         ("fused", fused_matrix),
     ):
         write_matrix_csv(output_dir / f"matrix_{name}.csv", matrix)
+
+    final_audit = [row for row in audit_rows if int(row["checkpoint_row"]) == 8]
+    significance = build_significance_report(
+        np.asarray([int(row["is_fake"]) for row in final_audit], dtype=np.int64),
+        np.asarray([int(row["test_generator_id"]) for row in final_audit], dtype=np.int64),
+        np.asarray([int(row["pred_saido"]) for row in final_audit], dtype=np.int64),
+        np.asarray([int(row["pred_saido_calibrated"]) for row in final_audit], dtype=np.int64),
+        np.asarray([int(row["pred_fused"]) for row in final_audit], dtype=np.int64),
+        seed=args.seed,
+        n_bootstrap=5000,
+    )
 
     with (output_dir / "fusion_audit.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=AUDIT_FIELDS)
@@ -564,14 +592,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "matrices": {
             "saido": saido_matrix.tolist(),
             "rita": rita_matrix.tolist(),
+            "saido_calibrated": saido_cal_matrix.tolist(),
             "fused": fused_matrix.tolist(),
         },
         "metrics": {
             "saido": matrix_metrics(saido_matrix),
             "rita": matrix_metrics(rita_matrix),
+            "saido_calibrated": matrix_metrics(saido_cal_matrix),
             "fused": matrix_metrics(fused_matrix),
         },
         "calibration": calibration_records,
+        "significance": significance,
         "rita_auc": {
             "val": _auc_by_generator(val_labels, val_p_rita, val_generators),
             "test": _auc_by_generator(test_labels, test_p_rita, test_generators),
@@ -590,9 +621,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     with report_path.open("w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, allow_nan=False)
 
+    significance_path = output_dir / "significance_report.json"
+    with significance_path.open("w", encoding="utf-8") as handle:
+        json.dump(significance, handle, indent=2, allow_nan=False)
+
     print(f"[saved] {report_path}")
     print(f"[saved] {output_dir / 'fusion_audit.csv'} ({len(audit_rows)} rows)")
-    for name in ("saido", "rita", "fused"):
+    for name in ("saido", "saido_calibrated", "rita", "fused"):
         metrics = report["metrics"][name]
         print(
             f"[summary] {name}: average_accuracy={metrics['average_accuracy']:.4f}, "
