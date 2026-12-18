@@ -372,6 +372,7 @@ def _calibration_subset(
     val_generators: np.ndarray,
     seed: int,
     seen_cache: dict[int, tuple[dict[str, object], float, float, str]],
+    rita_capability: dict[int, dict[str, object]],
 ) -> tuple[dict[str, object], float, float, str]:
     if test_generator <= checkpoint_row:
         mask = val_generators == test_generator
@@ -381,39 +382,33 @@ def _calibration_subset(
         p_r = val_p_rita[mask]
         y = val_labels[mask]
         folds = make_stratified_folds(y, n_splits=5, seed=seed + checkpoint_row * 17 + test_generator)
-        selection = select_fusion_with_cv(p_s, p_r, y, folds)
+        from .gating import select_fusion_against_calibrated_with_cv
+        capability = rita_capability.get(test_generator, {"enabled": False})
         rita_tau, _ = select_rita_threshold(p_r, y)
         saido_tau, _ = select_rita_threshold(p_s, y)
-        scope = "seen_generator_stratified_cv"
+        if bool(capability.get("enabled", False)):
+            selection = select_fusion_against_calibrated_with_cv(p_s, p_r, y, folds)
+            scope = "seen_generator_rita_capability_passed"
+        else:
+            selection = {"enabled": False, "fallback": True, "w": 0.0, "tau": float(saido_tau), "calibration_n": int(y.size), "reason": "RITA capability gate rejected"}
+            scope = "seen_generator_rita_capability_rejected"
+        selection = dict(selection)
+        selection["rita_capability_auc"] = capability.get("auc")
+        selection["rita_capability_ci_low"] = capability.get("ci_low")
+        selection["rita_capability_ci_high"] = capability.get("ci_high")
         seen_cache[test_generator] = (selection, float(rita_tau), float(saido_tau), scope)
         return selection, float(rita_tau), float(saido_tau), scope
 
     seen_mask = val_generators <= checkpoint_row
-    seen_generators = sorted(set(int(v) for v in val_generators[seen_mask].tolist()))
-    if len(seen_generators) >= 2:
-        p_s = val_p_saido[seen_mask]
-        p_r = val_p_rita[seen_mask]
-        y = val_labels[seen_mask]
-        groups = val_generators[seen_mask]
-        folds = make_leave_one_generator_out_folds(groups)
-        selection = select_fusion_with_cv(p_s, p_r, y, folds)
-        rita_tau, _ = select_rita_threshold(p_r, y)
-        saido_tau, _ = select_rita_threshold(p_s, y)
-        return (
-            selection,
-            float(rita_tau),
-            float(saido_tau),
-            "unseen_leave_one_generator_out_cv",
-        )
-
-    if len(seen_generators) == 1:
-        only = seen_generators[0]
-        if only not in seen_cache:
-            raise RuntimeError(f"Calibration for sole seen generator {only} was not computed")
-        selection, rita_tau, saido_tau, _ = seen_cache[only]
-        return selection, rita_tau, saido_tau, "unseen_single_seen_generator_fallback"
-
-    raise ValueError(f"No seen validation data for checkpoint row {checkpoint_row}")
+    if not np.any(seen_mask):
+        raise ValueError(f"No seen validation data for checkpoint row {checkpoint_row}")
+    p_s = val_p_saido[seen_mask]
+    p_r = val_p_rita[seen_mask]
+    y = val_labels[seen_mask]
+    rita_tau, _ = select_rita_threshold(p_r, y)
+    saido_tau, _ = select_rita_threshold(p_s, y)
+    selection = {"enabled": False, "fallback": True, "w": 0.0, "tau": float(saido_tau), "calibration_n": int(y.size), "reason": "unseen generator: RITA disabled"}
+    return selection, float(rita_tau), float(saido_tau), "unseen_generator_rita_disabled"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -444,6 +439,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     transform = build_saido_test_transform()
     model = build_saido_model(args.clip_model, scene_ids, device)
 
+    from .gating import bootstrap_auc_ci
+    rita_capability: dict[int, dict[str, object]] = {}
+    for generator_id in range(9):
+        mask = val_generators == generator_id
+        stats = bootstrap_auc_ci(val_labels[mask], val_p_rita[mask], n_bootstrap=2000, seed=args.seed + generator_id)
+        stats["enabled"] = bool(np.isfinite(stats["ci_low"]) and float(stats["ci_low"]) > 0.5)
+        rita_capability[generator_id] = stats
+
     saido_matrix = np.full((9, 9), np.nan, dtype=np.float64)
     rita_matrix = np.full((9, 9), np.nan, dtype=np.float64)
     fused_matrix = np.full((9, 9), np.nan, dtype=np.float64)
@@ -473,6 +476,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 val_generators,
                 args.seed,
                 seen_cache,
+                rita_capability,
             )
             weight = float(selection["w"])
             tau = float(selection["tau"])
@@ -607,6 +611,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "val": _auc_by_generator(val_labels, val_p_rita, val_generators),
             "test": _auc_by_generator(test_labels, test_p_rita, test_generators),
         },
+        "rita_capability": {str(k): v for k, v in rita_capability.items()},
         "reference_check": reference_check,
         "config": {
             "w_grid": [0.05, 0.10, 0.20, 0.30],
