@@ -351,3 +351,45 @@ class SceneRegOPlugin(StrategyPlugin):
                     )
                     param.grad.copy_(new_grad)
                 self.old_gradient[name] = param.grad.detach().clone()
+
+
+class SceneStabilityPlugin(StrategyPlugin):
+    """Finite checks and shared gradient clipping for fair comparisons."""
+
+    def __init__(self, max_grad_norm: float = 1.0) -> None:
+        super().__init__()
+        self.max_grad_norm = float(max_grad_norm)
+        self.max_observed_norm = 0.0
+
+    def before_training_exp(self, strategy, **kwargs):
+        self.max_observed_norm = 0.0
+
+    def before_update(self, strategy, **kwargs):
+        grads: list[torch.Tensor] = []
+        for name, param in strategy.model.named_parameters():
+            if param.grad is None:
+                continue
+            if not torch.isfinite(param.grad).all():
+                raise RuntimeError(f"Non-finite gradient before update: {name}")
+            grads.append(param.grad)
+        if not grads:
+            return
+        params = [param for _, param in strategy.model.named_parameters() if param.grad is not None]
+        if self.max_grad_norm > 0:
+            total_norm = torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+        else:
+            total_norm = torch.sqrt(sum((grad.detach().float().pow(2).sum() for grad in grads), torch.zeros((), device=grads[0].device)))
+        self.max_observed_norm = max(self.max_observed_norm, float(total_norm.item()))
+
+    def after_update(self, strategy, **kwargs):
+        for name, param in strategy.model.named_parameters():
+            if not torch.isfinite(param).all():
+                raise RuntimeError(f"Non-finite parameter after update: {name}")
+
+    def after_training_exp(self, strategy, **kwargs):
+        print(
+            f"[stability] exp={int(strategy.experience.current_experience)} "
+            f"max_preclip_grad_norm={self.max_observed_norm:.6f} "
+            f"clip={self.max_grad_norm:.6f}",
+            flush=True,
+        )

@@ -160,7 +160,7 @@ def _build_strategy(method: str, model, optimizer, criterion, evaluator, args):
 
 
 def _run_method(method: str, base_args: SimpleNamespace, output_dir: Path) -> dict[str, object]:
-    from avalanche.evaluation.metrics import accuracy_metrics
+    from avalanche.evaluation.metrics import accuracy_metrics, loss_metrics
     from avalanche.logging import InteractiveLogger, TextLogger
     from avalanche.models.SAIDO_CLIP import SAIDO_MultiScene
     from avalanche.training.plugins import EvaluationPlugin
@@ -205,10 +205,21 @@ def _run_method(method: str, base_args: SimpleNamespace, output_dir: Path) -> di
                 stream=True,
                 trained_experience=False,
             ),
+            loss_metrics(
+                minibatch=False,
+                epoch=True,
+                experience=True,
+                stream=True,
+            ),
             loggers=[InteractiveLogger(), TextLogger(log_handle)],
         )
         strategy = _build_strategy(
             method, model, optimizer, criterion, evaluator, base_args
+        )
+
+        from comparison.plugins import SceneStabilityPlugin
+        strategy.plugins.append(
+            SceneStabilityPlugin(max_grad_norm=float(getattr(base_args, "grad_clip", 1.0)))
         )
 
         matrix = np.full((9, 9), np.nan, dtype=np.float64)
@@ -288,6 +299,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
     return parser.parse_args(argv)
 
 
@@ -304,6 +316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     base_args = load_yaml_namespace(cli.yaml)
     base_args.device = resolve_device(cli.device)
     base_args.clip_model = cli.clip_model
+    base_args.grad_clip = float(cli.grad_clip)
     if cli.epochs is not None:
         base_args.nepoch = int(cli.epochs)
     if cli.lr is not None:
