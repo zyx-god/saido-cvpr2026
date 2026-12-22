@@ -1,0 +1,1 @@
+"""NPR external baseline adapter."""
