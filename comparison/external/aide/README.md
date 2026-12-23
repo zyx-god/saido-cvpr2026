@@ -38,6 +38,7 @@ Training follows AIDE's standard settings while using one T4-friendly schedule:
 - random Gaussian blur and JPEG perturbation, each with probability `0.1`
 - unified `grad_clip=5.0`
 - AMP automatically enabled on CUDA
+- non-finite AMP gradients skip the update and reduce GradScaler scale automatically
 
 The official AIDE code computes and projects the frozen ConvNeXt features
 inside `torch.no_grad`, so `convnext_proj` remains fixed. This adapter preserves
