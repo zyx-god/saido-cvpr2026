@@ -465,7 +465,9 @@ def load_resnet50_backbone(model: AIDEModel, checkpoint_path: str | Path) -> dic
     missing = [
         key
         for key in branch_state
-        if key != "conv1.weight" and key not in state
+        if key != "conv1.weight"
+        and not key.endswith(".num_batches_tracked")
+        and key not in state
     ]
     mismatched = [
         key

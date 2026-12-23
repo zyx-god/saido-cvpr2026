@@ -142,6 +142,9 @@ class AIDEModelTests(unittest.TestCase):
         fake_resnet = {key: value.clone() for key, value in source_state.items()}
         fake_resnet["conv1.weight"] = torch.zeros(64, 3, 7, 7)
         fake_resnet["bn1.weight"] = torch.full_like(fake_resnet["bn1.weight"], 2.5)
+        for key in list(fake_resnet):
+            if key.endswith(".num_batches_tracked"):
+                del fake_resnet[key]
         fake_resnet["fc.weight"] = torch.zeros(1000, 2048)
         target = SimpleNamespace(
             model_min=copy.deepcopy(branch),
@@ -152,7 +155,7 @@ class AIDEModelTests(unittest.TestCase):
             resnet_path = Path(tmp) / "resnet50.pth"
             torch.save(fake_resnet, resnet_path)
             metadata = load_resnet50_backbone(target, resnet_path)
-            self.assertGreater(metadata["loaded_keys"], 100)
+            self.assertGreater(metadata["loaded_keys"], 80)
             self.assertTrue(torch.all(target.model_min.bn1.weight == 2.5))
             self.assertTrue(torch.all(target.model_max.bn1.weight == 2.5))
 
