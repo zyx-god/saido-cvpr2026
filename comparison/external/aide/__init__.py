@@ -1,0 +1,1 @@
+"""AIDE sequential evaluation adapter."""
