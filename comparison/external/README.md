@@ -1,6 +1,7 @@
 # External Method Requirements
 
-UniVerse, NPR, AIDE, and Tang et al. are not implemented in this repository.
+NPR, UniVerse, and Tang et al. have sequential adapters under this directory.
+AIDE remains to be ported.
 For each method we need:
 
 1. Official source repository URL and commit/tag.
