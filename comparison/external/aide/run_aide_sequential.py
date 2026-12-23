@@ -495,6 +495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     matrix = np.full((GENERATOR_COUNT, GENERATOR_COUNT), np.nan, dtype=np.float64)
     max_grad_norm_seen = 0.0
+    skipped_grad_steps = 0
 
     for experience_id in range(GENERATOR_COUNT):
         configure_aide_trainable(model)
@@ -528,6 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         steps_per_epoch = math.ceil(len(training_loader) / args.grad_accum)
         total_steps = max(steps_per_epoch * args.epochs, 1)
         optimizer_step = 0
+        consecutive_skipped_steps = 0
         best_val = -1.0
         best_state: dict[str, torch.Tensor] | None = None
 
@@ -544,6 +546,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_loss = 0.0
             total_samples = 0
             max_grad_epoch = 0.0
+            epoch_skipped_grad_steps = 0
             optimizer.zero_grad(set_to_none=True)
             accum_count = 0
 
@@ -603,10 +606,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else:
                     grad_norm_tensor = _grad_norm(trainable_params)
                 if not torch.isfinite(grad_norm_tensor):
-                    raise FloatingPointError(
-                        f"Non-finite AIDE gradient at experience {experience_id}, "
-                        f"epoch {epoch}, step {optimizer_step}"
+                    if not use_amp:
+                        raise FloatingPointError(
+                            f"Non-finite AIDE gradient at experience {experience_id}, "
+                            f"epoch {epoch}, step {optimizer_step}"
+                        )
+                    skipped_grad_steps += 1
+                    epoch_skipped_grad_steps += 1
+                    consecutive_skipped_steps += 1
+                    optimizer.zero_grad(set_to_none=True)
+                    scaler.update()
+                    log(
+                        f"[aide] skipped non-finite AMP gradient at experience "
+                        f"{experience_id}, epoch {epoch}, step {optimizer_step}; "
+                        f"new scale={scaler.get_scale():.1f}"
                     )
+                    optimizer_step += 1
+                    accum_count = 0
+                    if consecutive_skipped_steps >= 16:
+                        raise FloatingPointError(
+                            "AIDE AMP failed to recover after 16 consecutive "
+                            f"non-finite gradients at experience {experience_id}"
+                        )
+                    continue
                 grad_norm = float(grad_norm_tensor.item())
                 max_grad_epoch = max(max_grad_epoch, grad_norm)
                 max_grad_norm_seen = max(max_grad_norm_seen, grad_norm)
@@ -618,6 +640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 optimizer.zero_grad(set_to_none=True)
                 optimizer_step += 1
                 accum_count = 0
+                consecutive_skipped_steps = 0
 
             if any(
                 not torch.isfinite(parameter).all() for parameter in trainable_params
@@ -631,6 +654,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gradient_lines.append(
                 f"experience={experience_id} epoch={epoch + 1} "
                 f"max_grad_norm={max_grad_epoch:.6f} lr={lr:.8f}"
+                f" skipped={epoch_skipped_grad_steps}"
             )
             should_validate = (
                 (epoch + 1) % args.val_every == 0 or epoch + 1 == args.epochs
@@ -725,6 +749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "label_smoothing": args.label_smoothing,
             "grad_clip": args.grad_clip,
             "max_grad_norm": max_grad_norm_seen,
+            "skipped_nonfinite_grad_steps": skipped_grad_steps,
             "val_every": args.val_every,
             "optimizer": "AdamW",
             "scheduler": "per-optimizer-step cosine",
