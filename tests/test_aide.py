@@ -117,6 +117,14 @@ class AIDEModelTests(unittest.TestCase):
             )
         self.assertTrue(torch.allclose(direct, cached_logits))
         self.assertTrue(torch.allclose(direct, partial_logits))
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            with torch.no_grad():
+                mixed_logits = model(
+                    inputs,
+                    cached_projected=cached,
+                    use_cached=torch.tensor([True, False]),
+                )
+        self.assertTrue(torch.isfinite(mixed_logits).all())
 
     def test_dct_and_perturbation_contract(self) -> None:
         dct = DCTBaseRecModule()

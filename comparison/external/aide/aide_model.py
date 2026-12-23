@@ -377,7 +377,10 @@ class AIDEModel(nn.Module):
             recompute = ~use_cached
             if bool(recompute.any()):
                 x_convnext = x_convnext.clone()
-                x_convnext[recompute] = self.project_convnext(tokens[recompute])
+                recomputed = self.project_convnext(tokens[recompute])
+                if recomputed.dtype != x_convnext.dtype:
+                    recomputed = recomputed.to(dtype=x_convnext.dtype)
+                x_convnext[recompute] = recomputed
 
         x_min = self.model_min(self.hpf(inputs[:, 0]))
         x_max = self.model_max(self.hpf(inputs[:, 1]))
