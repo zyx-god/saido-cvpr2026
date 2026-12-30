@@ -26,6 +26,17 @@ from rita_fusion.rita_model import (
     load_state_dict_strict,
     rita_step0_stats,
 )
+from rita_fusion.rita_process import (
+    PROCESS_SCALAR_FIELDS,
+    rita_process_feature_names,
+    rita_process_row,
+    rita_process_stats,
+)
+from rita_fusion.verify_rita_outputs import (
+    official_processed_mask,
+    official_reference_generate,
+    select_reference_localization_step,
+)
 
 
 class DataTests(unittest.TestCase):
@@ -146,6 +157,159 @@ class RitaModelTests(unittest.TestCase):
         self.assertTrue(((stats["p_tamper_mean"] >= 0) & (stats["p_tamper_mean"] <= 1)).all())
         self.assertTrue(((stats["p_tamper_p95"] >= 0) & (stats["p_tamper_p95"] <= 1)).all())
         self.assertTrue(((stats["tamper_ratio"] >= 0) & (stats["tamper_ratio"] <= 1)).all())
+
+
+class RitaProcessTests(unittest.TestCase):
+    def test_multistep_ar_tracks_observed_steps_and_mask_iou(self) -> None:
+        class SequenceDummy(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_classes = 4
+                self.eos_token_id = 2
+                self.seen_steps: list[int] = []
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                batch = x.shape[0]
+                height, width = x.shape[-2:]
+                step = int(x[0, 4, 0, 0].item())
+                self.seen_steps.append(step)
+                logits = torch.zeros((batch, 4, height, width), device=x.device)
+                if step == 0:
+                    logits[:, 0] = 8.0
+                elif step == 1:
+                    for index in range(batch):
+                        if float(x[index, 0, 0, 0]) < 0.5:
+                            logits[index, 2] = 8.0
+                        else:
+                            logits[index, 1] = 8.0
+                            logits[index, 0, :, : width // 2] = 8.0
+                else:
+                    logits[:, 2] = 8.0
+                return logits
+
+        model = SequenceDummy()
+        images = torch.zeros((2, 3, 8, 8))
+        images[1] = 1.0
+        stats = rita_process_stats(
+            model,
+            images,
+            max_steps=3,
+            eos_ratio=0.9,
+            amp=False,
+            return_step_raw=True,
+        )
+
+        self.assertEqual(model.seen_steps, [0, 1, 2])
+        self.assertEqual(stats["steps_taken"].tolist(), [2, 3])
+        self.assertEqual(stats["steps_to_eos"].tolist(), [2, 3])
+        self.assertEqual(stats["reached_eos"].tolist(), [True, True])
+        self.assertEqual(stats["steps_to_all_eos"].tolist(), [2, 3])
+        self.assertEqual(stats["reached_all_eos"].tolist(), [True, True])
+        self.assertEqual(stats["localization_step"].tolist(), [0, 1])
+        self.assertEqual(
+            stats["localization_mask"][0].tolist(),
+            torch.ones(8, 8).long().tolist(),
+        )
+        self.assertEqual(
+            stats["localization_mask"][1, :, :4].tolist(),
+            torch.ones(8, 4).long().tolist(),
+        )
+        self.assertEqual(
+            stats["localization_mask"][1, :, 4:].tolist(),
+            torch.zeros(8, 4).long().tolist(),
+        )
+        self.assertEqual(
+            stats["step_observed"].tolist(),
+            [[True, True, False], [True, True, True]],
+        )
+        self.assertTrue(torch.isnan(stats["step_p_tamper_mean"][0, 2]))
+        self.assertAlmostEqual(float(stats["step_mask_iou"][0]), 1.0)
+        self.assertAlmostEqual(float(stats["step_mask_iou"][1]), 0.5)
+        self.assertEqual(len(stats["step_logits"]), 3)
+        self.assertEqual(tuple(stats["step_logits"][0].shape), (2, 4, 8, 8))
+        self.assertEqual(stats["step_masks"][0].dtype, torch.uint8)
+        row = rita_process_row(stats, 0, 3)
+        self.assertIsNone(row["p_tamper_mean_step2"])
+        self.assertEqual(row["reached_eos"], 1)
+        self.assertEqual(row["localization_step"], 0)
+        self.assertTrue(set(PROCESS_SCALAR_FIELDS).issubset(row))
+        self.assertEqual(
+            len(rita_process_feature_names(3)), len(PROCESS_SCALAR_FIELDS) + 21
+        )
+
+
+class RitaOutputVerificationTests(unittest.TestCase):
+    def test_batched_sequence_matches_official_per_sample_generator(self) -> None:
+        class Dummy(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_classes = 4
+                self.eos_token_id = 2
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                batch = x.shape[0]
+                height, width = x.shape[-2:]
+                step = int(x[0, 4, 0, 0].item())
+                logits = torch.zeros((batch, 4, height, width), device=x.device)
+                if step == 0:
+                    logits[:, 0] = 8.0
+                elif step == 1:
+                    logits[:, 1] = 8.0
+                    logits[:, 0, :, : width // 2] = 8.0
+                else:
+                    logits[:, 2] = 8.0
+                return logits
+
+        model = Dummy()
+        images = torch.zeros((2, 3, 8, 8))
+        stats = rita_process_stats(
+            model,
+            images,
+            max_steps=3,
+            eos_ratio=0.9,
+            amp=False,
+            return_step_raw=True,
+        )
+        for batch_index in range(2):
+            reference = official_reference_generate(
+                model, images[batch_index], max_steps=3
+            )
+            self.assertEqual(len(reference), 3)
+            for step, reference_mask in enumerate(reference):
+                self.assertTrue(
+                    torch.equal(
+                        stats["step_masks"][step][batch_index],
+                        reference_mask.to(torch.uint8),
+                    )
+                )
+            reference_step, eos_fractions = select_reference_localization_step(
+                reference, eos_id=2, eos_ratio=0.9
+            )
+            self.assertEqual(reference_step, 1)
+            self.assertAlmostEqual(eos_fractions[-1], 1.0)
+            self.assertTrue(
+                torch.equal(
+                    stats["localization_class_mask"][batch_index],
+                    reference[reference_step].to(torch.uint8),
+                )
+            )
+            processed = official_processed_mask(
+                reference[reference_step], num_classes=4
+            )
+            self.assertTrue(
+                torch.equal(
+                    processed,
+                    stats["localization_mask"][batch_index].long(),
+                )
+            )
+
+    def test_eos_at_first_step_uses_nonnegative_fallback(self) -> None:
+        masks = [torch.full((4, 4), 2), torch.full((4, 4), 2)]
+        step, fractions = select_reference_localization_step(
+            masks, eos_id=2, eos_ratio=0.9
+        )
+        self.assertEqual(step, 0)
+        self.assertEqual(fractions, [1.0, 1.0])
 
 
 class EvaluateHelperTests(unittest.TestCase):

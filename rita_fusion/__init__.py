@@ -4,4 +4,6 @@ __all__ = [
     "data",
     "fusion",
     "rita_model",
+    "rita_process",
+    "verify_rita_outputs",
 ]

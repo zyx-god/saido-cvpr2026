@@ -12,10 +12,17 @@ from torchvision import transforms as T
 
 from .data import SampleSpec, count_by_generator, load_split_manifest
 from .fusion import roc_auc
-from .rita_model import load_rita_model, rita_step0_stats
+from .rita_model import load_rita_model
+from .rita_process import (
+    PROCESS_SCALAR_FIELDS,
+    PROCESS_STEP_FIELDS,
+    rita_process_feature_names,
+    rita_process_row,
+    rita_process_stats,
+)
 
 
-SCORE_FIELDS = [
+METADATA_FIELDS = [
     "sample_key",
     "split",
     "generator_id",
@@ -23,10 +30,18 @@ SCORE_FIELDS = [
     "scene_id",
     "scene",
     "is_fake",
+]
+
+# Kept for callers that import the original step-0 schema.
+SCORE_FIELDS = METADATA_FIELDS + [
     "p_tamper_mean",
     "p_tamper_p95",
     "tamper_ratio",
 ]
+
+
+def score_fields(max_steps: int) -> list[str]:
+    return METADATA_FIELDS + rita_process_feature_names(max_steps)
 
 
 def build_rita_transform() -> T.Compose:
@@ -59,7 +74,9 @@ class IndexedRitaDataset(Dataset):
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Precompute frozen RITA step-0 tamper scores for SAIDO captions."
+        description=(
+            "Precompute frozen RITA autoregressive process features for SAIDO captions."
+        )
     )
     parser.add_argument("--rita-ckpt", required=True, help="Official RITA best.pth")
     parser.add_argument("--dataset-root", required=True, help="Root of dataset_v2")
@@ -70,6 +87,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=3,
+        help="Maximum autoregressive steps; use 1 for legacy step-0 output.",
+    )
+    parser.add_argument(
+        "--eos-ratio",
+        type=float,
+        default=0.9,
+        help=(
+            "Official target-mask selection threshold: choose the step before "
+            "the first mask reaching this EOS fraction. It does not stop generation."
+        ),
+    )
     parser.add_argument(
         "--max-samples",
         type=int,
@@ -107,6 +139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
+    if args.max_steps <= 0:
+        raise ValueError("--max-steps must be positive")
+    if not 0.0 < args.eos_ratio <= 1.0:
+        raise ValueError("--eos-ratio must be in (0, 1]")
     device = resolve_device(args.device)
 
     dataset_root = Path(args.dataset_root).resolve()
@@ -145,7 +181,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     completed = 0
     for indices, images in loader:
         images = images.to(device, non_blocking=device.type == "cuda")
-        stats = rita_step0_stats(model, images, amp=not args.no_amp)
+        stats = rita_process_stats(
+            model,
+            images,
+            max_steps=args.max_steps,
+            eos_ratio=args.eos_ratio,
+            amp=not args.no_amp,
+        )
         for offset, sample_index in enumerate(indices.tolist()):
             sample = samples[sample_index]
             row = {
@@ -156,10 +198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "scene_id": sample.scene_id,
                 "scene": sample.scene,
                 "is_fake": sample.is_fake,
-                "p_tamper_mean": float(stats["p_tamper_mean"][offset]),
-                "p_tamper_p95": float(stats["p_tamper_p95"][offset]),
-                "tamper_ratio": float(stats["tamper_ratio"][offset]),
             }
+            row.update(rita_process_row(stats, offset, args.max_steps))
             rows.append(row)
         completed += len(indices)
         print(
@@ -176,15 +216,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_samples <= 0 and len(rows) != expected_total:
         raise RuntimeError(f"Expected {expected_total} total rows, got {len(rows)}")
 
+    bounded_scalars = {
+        field for field in PROCESS_SCALAR_FIELDS if field != "p_tamper_mean_delta_last_vs_step0"
+    } - {
+        "localization_step",
+        "steps_taken",
+        "steps_to_eos",
+        "reached_eos",
+        "steps_to_all_eos",
+        "reached_all_eos",
+    }
+    step_fields = [
+        template.format(step=step)
+        for step in range(args.max_steps)
+        for template in PROCESS_STEP_FIELDS
+    ]
     for row in rows:
-        for field in ("p_tamper_mean", "p_tamper_p95", "tamper_ratio"):
-            value = float(row[field])
-            if not (value == value and 0.0 <= value <= 1.0):
+        for field in PROCESS_SCALAR_FIELDS:
+            value = row[field]
+            if value is None:
+                raise RuntimeError(f"Missing {field} for {row['sample_key']}")
+            numeric = float(value)
+            if not (numeric == numeric and abs(numeric) < float("inf")):
+                raise RuntimeError(f"Invalid {field}={value!r} for {row['sample_key']}")
+            if field in bounded_scalars and not 0.0 <= numeric <= 1.0:
+                raise RuntimeError(f"Out-of-range {field}={value!r} for {row['sample_key']}")
+        if not 0 <= int(row["localization_step"]) < args.max_steps:
+            raise RuntimeError(f"Invalid localization_step for {row['sample_key']}")
+        if not 1 <= int(row["steps_taken"]) <= args.max_steps:
+            raise RuntimeError(f"Invalid steps_taken for {row['sample_key']}")
+        if not 1 <= int(row["steps_to_eos"]) <= args.max_steps + 1:
+            raise RuntimeError(f"Invalid steps_to_eos for {row['sample_key']}")
+        if not 1 <= int(row["steps_to_all_eos"]) <= args.max_steps + 1:
+            raise RuntimeError(f"Invalid steps_to_all_eos for {row['sample_key']}")
+        if not -1.0 <= float(row["p_tamper_mean_delta_last_vs_step0"]) <= 1.0:
+            raise RuntimeError(f"Invalid tamper delta for {row['sample_key']}")
+        for field in step_fields:
+            value = row[field]
+            if value is not None and not (0.0 <= float(value) <= 1.0):
                 raise RuntimeError(f"Invalid {field}={value!r} for {row['sample_key']}")
 
     output_path = output_dir / "rita_scores.csv"
     with output_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SCORE_FIELDS)
+        writer = csv.DictWriter(handle, fieldnames=score_fields(args.max_steps))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -194,7 +268,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         + ", ".join(f"{split}:{sum(r['split'] == split for r in rows)}" for split in args.splits)
     )
     print("[generators] " + str(count_by_generator(samples)))
-    print("[p_tamper_mean] " + _summary(rows, "p_tamper_mean"))
+    for field in (
+        "p_tamper_mean",
+        "p_tamper_p95",
+        "p_tamper_max",
+        "p_tamper_p95_max_across_steps",
+        "tamper_ratio_mean_across_steps",
+        "spatial_entropy",
+    ):
+        print(f"[{field}] " + _summary(rows, field))
     return 0
 
 

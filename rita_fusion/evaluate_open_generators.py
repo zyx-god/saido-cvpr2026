@@ -34,6 +34,11 @@ from .fusion import (
 from .gating import select_fusion_against_calibrated_with_cv
 from .precompute_scores import IndexedRitaDataset, build_rita_transform
 from .rita_model import load_rita_model, rita_step0_stats
+from .rita_process import (
+    rita_process_feature_names,
+    rita_process_row,
+    rita_process_stats,
+)
 from .significance import compare_binary_predictions, holm_adjust
 
 
@@ -58,6 +63,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rita-batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--no-amp-rita", action="store_true")
+    parser.add_argument(
+        "--rita-max-steps",
+        type=int,
+        default=3,
+        help="Maximum RITA autoregressive steps for process features.",
+    )
+    parser.add_argument(
+        "--rita-eos-ratio",
+        type=float,
+        default=0.9,
+        help=(
+            "Official target-mask selection threshold; generation stops only "
+            "when all pixels are EOS."
+        ),
+    )
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     return parser.parse_args(argv)
@@ -186,6 +206,56 @@ def score_rita_samples(
     if not np.isfinite(scores).all() or (scores < 0).any() or (scores > 1).any():
         raise FloatingPointError("RITA produced invalid open-generator scores")
     return scores
+
+
+@torch.no_grad()
+def score_rita_process_samples(
+    model: torch.nn.Module,
+    samples: Sequence[SampleSpec],
+    *,
+    device: torch.device,
+    batch_size: int,
+    num_workers: int,
+    amp: bool,
+    max_steps: int,
+    eos_ratio: float,
+) -> dict[str, np.ndarray]:
+    if batch_size <= 0:
+        raise ValueError("rita batch size must be positive")
+    feature_names = rita_process_feature_names(max_steps)
+    features = {
+        name: np.full(len(samples), np.nan, dtype=np.float64)
+        for name in feature_names
+    }
+    loader = DataLoader(
+        IndexedRitaDataset(samples, build_rita_transform()),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=device.type == "cuda",
+    )
+    completed = 0
+    for indices, images in loader:
+        images = images.to(device, non_blocking=device.type == "cuda")
+        stats = rita_process_stats(
+            model,
+            images,
+            max_steps=max_steps,
+            eos_ratio=eos_ratio,
+            amp=amp,
+        )
+        for offset, sample_index in enumerate(indices.tolist()):
+            row = rita_process_row(stats, offset, max_steps)
+            for name, value in row.items():
+                if value is not None:
+                    features[name][sample_index] = float(value)
+        completed += len(indices)
+        if completed == len(samples) or completed % max(batch_size * 20, 1) == 0:
+            print(f"[rita/process] {completed}/{len(samples)}", flush=True)
+    primary = features["p_tamper_mean"]
+    if not np.isfinite(primary).all() or (primary < 0).any() or (primary > 1).any():
+        raise FloatingPointError("RITA produced invalid process scores")
+    return features
 
 
 def _mean_finite(values: Sequence[float]) -> float:
@@ -414,12 +484,138 @@ def write_scores_csv(path: Path, rows: Sequence[dict[str, object]]) -> None:
         writer.writerows(rows)
 
 
+def write_process_features_csv(
+    path: Path,
+    samples: Sequence[SampleSpec],
+    features: dict[str, np.ndarray],
+) -> None:
+    fields = ["sample_key", "generator_id", "generator", "scene", "is_fake"]
+    fields.extend(features)
+    rows: list[dict[str, object]] = []
+    for index, sample in enumerate(samples):
+        row: dict[str, object] = {
+            "sample_key": sample.sample_key,
+            "generator_id": sample.generator_id,
+            "generator": sample.generator,
+            "scene": sample.scene,
+            "is_fake": sample.is_fake,
+        }
+        for name, values in features.items():
+            value = float(values[index])
+            row[name] = value if np.isfinite(value) else None
+        rows.append(row)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def evaluate_rita_process_features(
+    features: dict[str, np.ndarray],
+    labels: np.ndarray,
+    generators: np.ndarray,
+    generator_names: dict[int, str],
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    report: dict[str, object] = {}
+    rows: list[dict[str, object]] = []
+    for feature, raw_scores in features.items():
+        scores = np.asarray(raw_scores, dtype=np.float64)
+        by_generator: dict[str, object] = {}
+        aucs: list[float] = []
+        for generator_id, generator_name in generator_names.items():
+            mask = (generators == generator_id) & np.isfinite(scores)
+            y = labels[mask]
+            s = scores[mask]
+            auc_value = roc_auc(y, s) if y.size else float("nan")
+            if np.isfinite(auc_value):
+                aucs.append(auc_value)
+                direction = "higher_for_fake" if auc_value >= 0.5 else "lower_for_fake"
+            else:
+                direction = "undefined"
+            by_generator[generator_name] = {
+                "n": int(y.size),
+                "n_real": int(np.sum(y == 0)),
+                "n_fake": int(np.sum(y == 1)),
+                "auc": float(auc_value),
+                "direction": direction,
+            }
+            rows.append(
+                {
+                    "feature": feature,
+                    "generator_id": generator_id,
+                    "generator": generator_name,
+                    **by_generator[generator_name],
+                    "direction_adjusted_auc": (
+                        max(auc_value, 1.0 - auc_value)
+                        if np.isfinite(auc_value)
+                        else float("nan")
+                    ),
+                }
+            )
+        macro_auc = float(np.mean(aucs)) if aucs else float("nan")
+        macro_adjusted = (
+            float(max(macro_auc, 1.0 - macro_auc)) if np.isfinite(macro_auc) else float("nan")
+        )
+        macro_direction = (
+            "higher_for_fake"
+            if np.isfinite(macro_auc) and macro_auc >= 0.5
+            else "lower_for_fake"
+            if np.isfinite(macro_auc)
+            else "undefined"
+        )
+        report[feature] = {
+            "macro_auc": macro_auc,
+            "macro_auc_direction_adjusted": macro_adjusted,
+            "preferred_direction": macro_direction,
+            "by_generator": by_generator,
+        }
+        finite_mask = np.isfinite(scores)
+        rows.append(
+            {
+                "feature": feature,
+                "generator_id": -1,
+                "generator": "MACRO",
+                "n": int(np.sum(finite_mask)),
+                "n_real": int(np.sum(labels[finite_mask] == 0)),
+                "n_fake": int(np.sum(labels[finite_mask] == 1)),
+                "auc": macro_auc,
+                "direction": macro_direction,
+                "direction_adjusted_auc": macro_adjusted,
+            }
+        )
+    return report, rows
+
+
+def write_feature_auc_csv(
+    path: Path, rows: Sequence[dict[str, object]]
+) -> None:
+    fields = [
+        "feature",
+        "generator_id",
+        "generator",
+        "n",
+        "n_real",
+        "n_fake",
+        "auc",
+        "direction",
+        "direction_adjusted_auc",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.saido_batch_size <= 0 or args.rita_batch_size <= 0:
         raise ValueError("Batch sizes must be positive")
     if args.num_workers < 0:
         raise ValueError("--num-workers must be non-negative")
+    if args.rita_max_steps <= 0:
+        raise ValueError("--rita-max-steps must be positive")
+    if not 0.0 < args.rita_eos_ratio <= 1.0:
+        raise ValueError("--rita-eos-ratio must be in (0, 1]")
 
     device = resolve_device(args.device)
     dataset_root = Path(args.dataset_root).resolve()
@@ -465,22 +661,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[rita/open] scoring dataset_v2 validation", flush=True)
     rita_model = load_rita_model(args.rita_ckpt, device)
     rita_amp = (not args.no_amp_rita) and device.type == "cuda"
-    val_p_rita = score_rita_samples(
+    val_rita_features = score_rita_process_samples(
         rita_model,
         val_samples,
         device=device,
         batch_size=args.rita_batch_size,
         num_workers=args.num_workers,
         amp=rita_amp,
+        max_steps=args.rita_max_steps,
+        eos_ratio=args.rita_eos_ratio,
     )
-    open_p_rita = score_rita_samples(
+    open_rita_features = score_rita_process_samples(
         rita_model,
         open_samples,
         device=device,
         batch_size=args.rita_batch_size,
         num_workers=args.num_workers,
         amp=rita_amp,
+        max_steps=args.rita_max_steps,
+        eos_ratio=args.rita_eos_ratio,
     )
+    val_p_rita = val_rita_features["p_tamper_mean"]
+    open_p_rita = open_rita_features["p_tamper_mean"]
     del rita_model
     gc.collect()
     if device.type == "cuda":
@@ -538,6 +740,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     open_labels = np.asarray([sample.is_fake for sample in open_samples], dtype=np.int64)
     open_generators = np.asarray(
         [sample.generator_id for sample in open_samples], dtype=np.int64
+    )
+    process_feature_auc, feature_auc_rows = evaluate_rita_process_features(
+        open_rita_features,
+        open_labels,
+        open_generators,
+        generator_names,
+    )
+    write_process_features_csv(
+        output_dir / "open_generator_rita_process_features.csv",
+        open_samples,
+        open_rita_features,
+    )
+    write_feature_auc_csv(
+        output_dir / "open_generator_rita_feature_auc.csv",
+        feature_auc_rows,
     )
 
     method_data = evaluation_methods(open_p_saido, open_p_rita, calibration)
@@ -632,6 +849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
         "macro_metrics": macro_metrics,
         "comparisons": comparisons,
+        "rita_process_feature_auc": process_feature_auc,
         "config": {
             "saido_checkpoint": str(Path(args.saido_checkpoint)),
             "rita_checkpoint": str(Path(args.rita_ckpt)),
@@ -639,6 +857,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "dataset_root": str(dataset_root),
             "captions_dir": str(captions_dir),
             "seed": args.seed,
+            "rita_max_steps": args.rita_max_steps,
+            "rita_eos_ratio": args.rita_eos_ratio,
         },
         "notes": {
             "primary_open_metric": (
@@ -649,6 +869,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "leakage_control": (
                 "Open-generator labels are used only after frozen calibration "
                 "parameters have been selected from dataset_v2 validation."
+            ),
+            "rita_process_features": (
+                "Process-feature AUCs are descriptive final metrics on open "
+                "labels; they never feed calibration or fusion weights."
             ),
         },
     }

@@ -13,6 +13,7 @@ from PIL import Image
 from rita_fusion import evaluate_open_generators as open_eval
 from rita_fusion.data import SampleSpec
 from rita_fusion.fusion import W_GRID
+from rita_fusion.rita_process import rita_process_feature_names
 
 
 def _write_image(path: Path) -> None:
@@ -125,12 +126,17 @@ class OpenGeneratorEvaluationTests(unittest.TestCase):
                     dtype=np.float64,
                 )
 
-            def fake_rita_scores(model, samples, **kwargs):
-                del model, kwargs
-                return np.asarray(
+            def fake_rita_process_scores(model, samples, **kwargs):
+                del model
+                values = np.asarray(
                     [0.9 if sample.is_fake else 0.1 for sample in samples],
                     dtype=np.float64,
                 )
+                max_steps = int(kwargs["max_steps"])
+                return {
+                    name: values.copy()
+                    for name in rita_process_feature_names(max_steps)
+                }
 
             with mock.patch.object(
                 open_eval, "resolve_device", return_value=torch.device("cpu")
@@ -146,8 +152,8 @@ class OpenGeneratorEvaluationTests(unittest.TestCase):
                 open_eval, "load_rita_model", return_value=object()
             ), mock.patch.object(
                 open_eval,
-                "score_rita_samples",
-                side_effect=fake_rita_scores,
+                "score_rita_process_samples",
+                side_effect=fake_rita_process_scores,
             ):
                 status = open_eval.main(
                     [
@@ -171,6 +177,12 @@ class OpenGeneratorEvaluationTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertTrue((output_dir / "open_generator_summary.csv").is_file())
             self.assertTrue((output_dir / "open_generator_scores.csv").is_file())
+            self.assertTrue(
+                (output_dir / "open_generator_rita_process_features.csv").is_file()
+            )
+            self.assertTrue(
+                (output_dir / "open_generator_rita_feature_auc.csv").is_file()
+            )
             report = json.loads(
                 (output_dir / "open_generator_report.json").read_text(
                     encoding="utf-8"
